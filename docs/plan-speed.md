@@ -89,9 +89,9 @@ freefall replay ~/ff-runs/<run>.jsonl
 same either way: nothing is cached yet.
 
 For "press <name>": say "press <a button name>" with a target app selected
-and check the task's log says `instant: element` and no `turn` event was
-written. The time from release to the client's `computer.commands` should be
-under 100 ms.
+and check the run log: its `run_done` event has `summary: element` and
+`turns: 0`, and no `turn` event was written. The time from release to the
+client's `computer.commands` should be under 100 ms.
 
 ## What this does not change
 
