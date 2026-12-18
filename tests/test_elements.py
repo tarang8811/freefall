@@ -425,7 +425,10 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
         async with client(decider="fake") as (ws, s):
             await send(ws, "ax.elements", **payload(FIELD, SEARCH))
             await asyncio.sleep(0.05)
-            await send(ws, "input.text.append", text="press search")
+            # Not "press Search": that names the button and runs as an instant
+            # element command (tests/test_instant_elements.py); this exercises
+            # the planner's replan on a stale element.
+            await send(ws, "input.text.append", text="run a search")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ws.send(frame(18, "red"))
             await send(

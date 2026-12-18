@@ -1194,6 +1194,12 @@ class Session:
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
+            if intent is None and self.target_app and not self.local:
+                # A named control on the current screen ("press Search"):
+                # the client's element table resolves it, no model needed.
+                # Only when the brain would act on that table itself.
+                f = self.ring.newest()
+                intent = instant.match_element(text, self.elements.for_frame(f.width, f.height) if f else None)
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
         self.require_key(provider or self.cfg.provider)

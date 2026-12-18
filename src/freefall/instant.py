@@ -35,7 +35,7 @@ from dataclasses import dataclass
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
-from .commands import MAX_TYPE_CHARS, quote
+from .commands import MAX_TYPE_CHARS, element_name, element_role, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
 from .open_links import instant_link, link_error
 
@@ -167,7 +167,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat
+    kind: str  # open | scroll | press | click | type | repeat | element
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -176,6 +176,7 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
+    element: int = 0  # element: the id in the client's table (`press #N`)
 
 
 def _quoted(s: str) -> str | None:
@@ -372,6 +373,68 @@ def _scaled(v: int, k: float) -> int:
     return int(math.copysign(max(40, round(abs(v) * k)), v))
 
 
+# Named controls a spoken "press <name>" may act on without a model. The
+# line it makes, `press #N`, goes through the safety gate like a model's:
+# a benign name runs on the gate's fast path, a name that says send, pay or
+# delete asks first (the name floor), and a dialog around it asks too.
+ELEMENT_ROLES = frozenset({"button", "link", "menuitem", "tab", "checkbox", "radiobutton", "menubutton", "popupbutton"})
+_ELEMENT_VERB = re.compile(r"^(?:press|click|tap|hit|select|choose)\s+(?:on\s+)?(?:the\s+)?(.+)$", re.I | re.S)
+_ELEMENT_SUFFIX = re.compile(r"\s+(button|link|tab|menu item|menu|item|checkbox|option)$", re.I)
+_ROLE_WORDS = {
+    "button": {"button", "menubutton", "popupbutton"},
+    "link": {"link"},
+    "tab": {"tab"},
+    "menu item": {"menuitem"},
+    "menu": {"menuitem", "menubutton"},
+    "item": {"menuitem"},
+    "checkbox": {"checkbox"},
+    "option": {"radiobutton", "menuitem"},
+}
+MAX_ELEMENT_NAME = 80
+
+
+def _spoken(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def match_element(text: str, table) -> Intent | None:
+    """`press Search`, `click the Compose button`, `tap Inbox tab`: the one
+    enabled control in `table` (an elements.ElementTable for the current
+    frame) whose visible name is the spoken name, as `press #N`. None when
+    no control, more than one, a disabled one, or a name shorter than two
+    characters matches: the planner decides then. Only runs after match():
+    `press return` and `press cmd+t` are keys, never element names.
+    """
+    if table is None or not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
+        return None
+    request = _POLITE.sub("", text.strip())
+    if please := _PLEASE_SUFFIX.search(request):
+        request = request[: please.start()].rstrip().removesuffix(",")
+    s = request.replace("’", "'").rstrip(" .!?").strip()
+    m = _ELEMENT_VERB.match(s)
+    if m is None:
+        return None
+    name = m.group(1).strip()
+    roles: set[str] | None = None
+    if suffix := _ELEMENT_SUFFIX.search(name):
+        roles = _ROLE_WORDS[suffix.group(1).lower()]
+        name = name[: suffix.start()].strip()
+    name = name.strip("\"'“”‘«»").strip()
+    if not 2 <= len(name) <= MAX_ELEMENT_NAME:
+        return None
+    want = _spoken(name)
+    hits = []
+    for n, el in table.elements.items():
+        role = element_role(el)
+        if role not in ELEMENT_ROLES or (roles is not None and role not in roles) or el.get("enabled") is False:
+            continue
+        if _spoken(element_name(el)) == want:
+            hits.append(n)
+    if len(hits) != 1:
+        return None
+    return Intent("element", text=name, element=hits[0])
+
+
 def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | None = None) -> list[str]:
     """Command lines for `intent` on a frame of `width` x `height` pixels.
 
@@ -403,6 +466,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
         return ["open " + quote(intent.text)]
+    if k == "element":
+        return [f"press #{intent.element}"]
     if k == "click":
         if pointer is None:
             raise InstantError(
