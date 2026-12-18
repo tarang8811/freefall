@@ -2373,11 +2373,22 @@ class Brain:
                 for w in self._watchers:
                     w.cancel()
                 self._watchers = []
+                self._end_provider_run()
                 await self._let_go_bounded("run ended with an error or a cancel")
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
                 raise
+
+    def _end_provider_run(self) -> None:
+        """Tell a provider that keeps state for one run (the ChatGPT plan's
+        Codex thread) that the run is over, so nothing carries into the next."""
+        end = getattr(self.provider, "end_run", None)
+        if callable(end):
+            try:
+                end()
+            except Exception as exc:
+                self._log("provider_end_run", error=error_text(exc, limit=200))
 
     def acting(self):
         """The acting lock when this brain posts real input (not Dry-run or
@@ -2613,6 +2624,7 @@ class Brain:
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
         result.timings = self.timings
+        self._end_provider_run()
         for t in self.timings:
             self._log("timing", **t.to_dict())
         self._log(

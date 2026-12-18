@@ -288,6 +288,10 @@ class Config:
     # installed or downloaded by Freefall, and never set by ./freefall.toml.
     codex_bin: str = ""
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
+    # Planner turns one ephemeral Codex thread serves in a run before a fresh
+    # one starts: the system prompt and the earlier turns then come from the
+    # prompt cache. 1 = a new thread every turn (no history kept in Codex).
+    codex_thread_turns: int = 12
 
     # Ollama: thinking is off by default so thinking models
     # answer with command lines fast. [ollama] think = true keeps it on for
@@ -609,6 +613,10 @@ def load_config(
     if not cfg.runs_dir.strip():
         raise ConfigError("runs_dir cannot be blank (check --runs-dir, FREEFALL_RUNS_DIR or the config file)")
     # A zero-length deque silently drops every frame. A turn needs at least one.
+    if not 1 <= cfg.codex_thread_turns <= 100:
+        raise ConfigError(
+            "codex_thread_turns must be between 1 and 100 (check FREEFALL_CODEX_THREAD_TURNS or the config file)"
+        )
     if not 1 <= cfg.ring_size <= sys.maxsize:
         raise ConfigError(
             f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"

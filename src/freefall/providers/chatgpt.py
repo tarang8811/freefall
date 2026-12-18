@@ -28,8 +28,16 @@ What Freefall does and does not do here:
   provider. If Codex starts any other tool, the turn is interrupted and the
   step fails closed.
 
-Each `stream()` call is one ephemeral thread with one turn: the brain sends a
-fresh system prompt and context every turn, so no history is kept in Codex.
+A provider instance lives for one run (the brain builds one per task), and
+it keeps one ephemeral Codex thread across its turns (`codex_thread_turns`,
+default 12 turns, 1 restores a fresh thread per turn): the system prompt goes
+to Codex once as the thread's base instructions and every turn then sends only
+the current screen and context. Codex resends the thread to OpenAI as a stable
+prefix, so later turns read the instructions and the earlier turns from the
+prompt cache instead of paying full prefill again. The thread is dropped and a
+new one started when the system prompt changes, the cap is reached, a turn was
+interrupted or failed (its state is unknown), or the brain ends the run
+(`end_run`). Threads are never saved: `ephemeral` stays on.
 One app-server process is shared per event loop and binary.
 """
 
@@ -50,6 +58,9 @@ from .. import __version__
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
+# Turns one ephemeral thread serves before a fresh one starts (see the module
+# docstring): bounds how many screenshots the thread accumulates.
+DEFAULT_THREAD_TURNS = 12
 MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
@@ -755,6 +766,7 @@ class ChatGPTProvider:
         argv: list[str] | None = None,
         transport_factory: Callable[[list[str], str | None], Transport] | None = None,
         turn_timeout_s: float = 90.0,
+        thread_turns: int = DEFAULT_THREAD_TURNS,
     ):
         self.model = "" if model in ("", "default") else model
         self.name = f"chatgpt:{self.model or 'default'}"
@@ -764,7 +776,11 @@ class ChatGPTProvider:
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
+        self.thread_turns = max(1, int(thread_turns))
         self.timing = StreamTiming()
+        # The run's Codex thread: (thread id, its base instructions, turns taken).
+        self._thread: tuple[str, str, int] | None = None
+        self.thread_starts = 0  # threads started by this instance (telemetry, tests)
 
     def _launch(self) -> list[str]:
         if self._argv is None:
@@ -815,10 +831,11 @@ class ChatGPTProvider:
         self.timing = StreamTiming()
         client = await self._client()
         instructions, items = build_input(messages, images)
-        started = await client.request("thread/start", self._thread_params(instructions))
-        thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
-        if not thread_id:
-            raise ProviderError("Codex thread/start returned no thread id")
+        thread_id, reused = await self._thread_for(client, instructions)
+        if reused:
+            # The thread holds the earlier turns: say so once per turn, so the
+            # model reads the new screen as the latest state, not a repeat.
+            items[-1]["text"] = "Next turn of the same task. " + items[-1]["text"]
         queue = client.subscribe(thread_id)
         turn_id = ""
         finished = False
@@ -832,6 +849,7 @@ class ChatGPTProvider:
         calls_seen: set[str] = set()
         attempt = 0
         attempt_len = 0
+        keep = False  # the turn completed and this thread can take the next one
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -920,6 +938,7 @@ class ChatGPTProvider:
                         err = t.get("error") or {}
                         raise ProviderError(codex_error("Codex turn failed", err, self.model))
                     break
+            keep = True
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the
                 # safety gate decide what they are, as for any text provider.
@@ -929,6 +948,11 @@ class ChatGPTProvider:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
             client.unsubscribe(thread_id)
+            if keep and self._thread and self._thread[0] == thread_id:
+                tid, instr, n = self._thread
+                self._thread = (tid, instr, n + 1)
+            else:
+                self._thread = None  # interrupted, failed or stopped: its state is unknown
             if turn_id and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
                 # Fire and forget, so cancellation is never held up.
@@ -940,6 +964,28 @@ class ChatGPTProvider:
                 except RuntimeError:
                     pass  # the event loop is already shutting down
             self.timing.mark_done()
+
+    async def _thread_for(self, client: CodexClient, instructions: str) -> tuple[str, bool]:
+        """(thread id, reused). The run's thread when it has the same base
+        instructions and turns left; else a fresh ephemeral thread."""
+        if self._thread is not None:
+            tid, instr, n = self._thread
+            if instr == instructions and n < self.thread_turns:
+                return tid, True
+            self._thread = None
+        started = await client.request("thread/start", self._thread_params(instructions))
+        thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
+        if not thread_id:
+            raise ProviderError("Codex thread/start returned no thread id")
+        self.thread_starts += 1
+        if self.thread_turns > 1:
+            self._thread = (thread_id, instructions, 0)
+        return thread_id, False
+
+    def end_run(self) -> None:
+        """The brain's run is over: the next request starts a fresh thread.
+        The thread is ephemeral in Codex, nothing is saved or archived."""
+        self._thread = None
 
     @staticmethod
     async def _deny(client: CodexClient, msg: dict) -> None:
@@ -959,4 +1005,5 @@ def create(model: str, config: Any) -> ChatGPTProvider:
         codex_bin=find_codex(config),
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=getattr(config, "codex_effort", "low"),
+        thread_turns=getattr(config, "codex_thread_turns", DEFAULT_THREAD_TURNS),
     )
